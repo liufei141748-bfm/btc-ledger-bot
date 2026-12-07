@@ -1,3 +1,9 @@
+/*
+ * Trade 15-minute breakouts when a peer asset confirms the trend. Manage one
+ * position with volatility-based stops and a portfolio drawdown limit.
+ * Read newline-delimited JSON from stdin and write one JSON decision to
+ * stdout per input line. Invalid candles receive a hold decision.
+ */
 const STEP_MS = 15 * 60_000;
 const MAX_LINE_LENGTH = 1_048_576;
 const SCALE = 1_000_000_000_000n;
@@ -64,6 +70,21 @@ function readPrice(value: unknown): bigint | null {
   return BigInt(value);
 }
 
+function parseCandleRecord(record: Record<string, unknown>): Candle | null {
+  const { asset, t, volume } = record;
+  if (asset !== 'ETH' && asset !== 'SOL' && asset !== 'RAY') return null;
+  if (typeof t !== 'number' || !Number.isSafeInteger(t) || t < 0 || volume !== '0') return null;
+
+  // Candle prices arrive as decimal strings. Keep them as integer pBTC for exact fills and equity marks.
+  const open = readPrice(record.open);
+  const high = readPrice(record.high);
+  const low = readPrice(record.low);
+  const close = readPrice(record.close);
+  if (open === null || high === null || low === null || close === null) return null;
+  if (open <= 0n || close <= 0n || high < open || high < close || low > open || low > close) return null;
+  return { asset, t, open, close };
+}
+
 function parseCandle(line: string): Candle | null {
   let parsed: unknown;
   try {
@@ -74,18 +95,7 @@ function parseCandle(line: string): Candle | null {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   if (Object.keys(parsed).length !== 7) return null;
 
-  const record = parsed as Record<string, unknown>;
-  const { asset, t, volume } = record;
-  if (asset !== 'ETH' && asset !== 'SOL' && asset !== 'RAY') return null;
-  if (typeof t !== 'number' || !Number.isSafeInteger(t) || t < 0 || volume !== '0') return null;
-
-  const open = readPrice(record.open);
-  const high = readPrice(record.high);
-  const low = readPrice(record.low);
-  const close = readPrice(record.close);
-  if (open === null || high === null || low === null || close === null) return null;
-  if (open <= 0n || close <= 0n || high < open || high < close || low > open || low > close) return null;
-  return { asset, t, open, close };
+  return parseCandleRecord(parsed as Record<string, unknown>);
 }
 
 function afterFee(amount: bigint): bigint {
@@ -138,18 +148,18 @@ function entryVolatility(closes: number[]): number | null {
   if (close <= Math.max(...closes.slice(end - BREAKOUT_BARS, end))) return null;
 
   let absoluteReturns = 0;
-  let recentPath = 0;
+  let recentAbsoluteMove = 0;
   for (let i = end - TREND_BARS + 1; i <= end; i++) {
     const move = Math.abs(closes[i]! - closes[i - 1]!);
     absoluteReturns += move / closes[i - 1]!;
-    if (i > end - MOMENTUM_BARS) recentPath += move;
+    if (i > end - MOMENTUM_BARS) recentAbsoluteMove += move;
   }
   const volatility = absoluteReturns / TREND_BARS;
   const minTrendReturn = Math.max(TREND_MIN_RETURN, volatility * TREND_VOL_MULTIPLIER);
   const minMomentumReturn = Math.max(MOMENTUM_MIN_RETURN, volatility * MOMENTUM_VOL_MULTIPLIER);
   if (close < trendStart * (1 + minTrendReturn)) return null;
   if (close < recentStart * (1 + minMomentumReturn)) return null;
-  if (close - recentStart < recentPath * MIN_EFFICIENCY) return null;
+  if (close - recentStart < recentAbsoluteMove * MIN_EFFICIENCY) return null;
   return volatility;
 }
 
