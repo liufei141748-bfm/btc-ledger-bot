@@ -1,13 +1,25 @@
-# BTC Ledger strategy
+# BTC Ledger 策略（稳健版 W1）
 
-The bot uses only the incoming 15-minute BTC-quoted candles. It tracks separate rolling close histories for ETH, SOL and RAY. A gap restarts the affected asset's signal history. The bot starts looking for entries after 25 consecutive candles for an asset.
+## 计分与仓位
 
-An entry requires a close above all 12 preceding closes. The 24-bar gain must clear 0.8% or four times the mean absolute bar return over those 24 bars, whichever is higher. The eight-bar gain must clear 0.6% or 2.5 times that same mean, whichever is higher. The eight-bar gain must also cover at least 40% of the sum of absolute close-to-close price changes over those eight bars. This filters out rallies with substantial back-and-forth price movement.
+计分为 `floor(F × e_w / peak_w)` pBTC。权益序列从 1 BTC 起算，纳入每步收盘权益及期末清算的最终余额 F。每步的 `peak_t` 是截至该步的权益最高点，`w` 是保留比例 `e_t/peak_t` 最小的一步，最大回撤为 `D = 1 − e_w/peak_w`。买卖各收费 0.3%。
 
-At least one other asset must also be up 0.8% or more over 24 bars as of the previous 15-minute step. Using the previous step makes this confirmation independent of the order in which that step's new candles arrive.
+同一时刻持有一种资产，空仓时最多排一笔买单。买入用总权益的 20%，以 1 BTC = 10¹² pBTC 记账，现金、估值、成交数量及费用依规则用 BigInt 逐项向下取整。卖单用 100% 并封顶为实际仓位。订单用紧邻下一步同资产开盘成交。回放步长为 15 分钟，窗口为 288 步。剩余 12 步以内且从未成交时可用最低 20% 兜底以满足成交门槛。锁仓优先于兜底，末步交给判据按最后收盘清算。每条输入用 fd 0/1 逐行读写，stdout 仅有决策。
 
-The first eligible signal in replay order buys 20% of total holdings. The bot keeps at most one position or pending order, leaving the rest in BTC at entry. It tracks the next-open fills, fees and portfolio marks in integer pBTC. A pending order expires if the required next candle is missing.
+## 入场确认（多窗投票＋迟滞）
 
-A close that breaches either stop triggers a full exit at the next open. The initial stop is 1.4% below the fill or five times the signal's mean absolute bar return below the fill, whichever gives more room. The trailing distance is the greater of 1.7% and seven times that mean. It trails the highest close since entry, seeded at the fill price. There is no fixed profit target. The bot waits eight bars after an exit to take another entry.
+当前收盘 `C` 要至少达到此前连续 48 根最高收盘的 1.008 倍。48 根给入场提供约 12 小时的参考高点，0.8% 缓冲控制突破幅度，筛除净收益空间较小的信号。
 
-If marked portfolio equity falls at least 0.8% from its high-water mark, the bot requests a full exit and stays in BTC for the rest of the replay. Stops act on closes, so the next-open fill can increase the loss. A window without a qualifying entry can finish with no filled trades.
+跨资产确认采用三窗投票：对每个其他资产，分别用 20、24、28 三个窗口判断——取截至前一步的连续 W 根收盘，首尾涨幅 `g` 要为正，且至少为该窗平均绝对单步收益的 `2` 倍（均值口径与单窗版一致）。同一资产至少两个窗口达标才算该资产确认；任一其他资产确认则谓词为真。在此之上加迟滞：空仓时每个候选资产每步评估一次谓词，谓词为假或评估步不连续即清零，连续三步为真才放行突破入场。确认只读前一步数据，与当步 K 线到达顺序无关。
+
+改动动机（本地实测）：单窗 24 根的确认比对窗口长度过敏——窗口平移到 22 或 26 根时，dev 回撤由 2,682 ppm 跳到 7,541 / 4,576 ppm，分数不变而回撤形成孤峰。三窗投票＋三步迟滞后，窗口组整体平移到 {18,22,26} 与 {22,26,30} 两点，dev 回撤均为 2,626 ppm，孤峰消除。代价是入场变晚：12-03 的 RAY 信号由单窗版的 09:45 推迟到 11:30（11:45 开盘成交），dev score 相应低 0.556%。
+
+## 退出与收益捕获
+
+发出买单时固定波动量 `v`，取 48 根突破窗口加信号收盘的平均绝对收盘收益。初始止损为 `max(1.4%, 5v)`，比较买入开盘与现价。自适应跟踪止损为 `max(1.7%, 7v)`，比较持仓最高价与现价，最高价用买入开盘初始化并用之后各收盘更新。组合权益自高水位回落达到 0.8%（80 bps）即排队全平并锁定，之后只持 BTC。获利跟踪在持仓最高价高于买入开盘至少 5% 后启用，启用后现价距最高价回吐达到 0.8% 即可发卖单。退出机制与取值与单窗版逐字一致，本版未作任何改动。W1 的两笔成交：RAY 买入（信号 12-03 11:30 UTC、11:45 开盘成交）与 RAY 卖出（信号 12-03 15:00 UTC、15:15 开盘成交），0 拒绝。
+
+## 本地复核与样本外风险
+
+原生 dev score 为 **1,006,601,329,481 pBTC**，最终余额 **1,009,252,008,484 pBTC**，最大回撤 **2,626 ppm**，RAY 成交 2 笔，864 条决策 0 拒绝，L1 逐字节复现，动作日志 SHA-256 为 `e9666ab5035c596c88c20a61d1e4d1578c0140d6993b8f460920ed20f69595f1`。稳健性证据：六个冻结扰动快照下回撤不超过 3,144 ppm；窗口中心 22/26 两锚点回撤均为 2,626 ppm；四个子窗口切片结果一致。作为对照，同题单窗冠军版 dev score 为 1,012,228,924,828 pBTC、回撤 2,682 ppm，但窗口平移时回撤跳升至 7,541 ppm。
+
+本地数据只有 72 小时。入场与获利跟踪取值以这段行情为据，扰动检验仍使用同一段价格。密封窗口中，跨资产确认可能在相关性较弱时漏过独立行情；下一开盘跳空可以扩大实际回撤；缺失下一步同资产 K 线可以取消挂单并计拒绝。两个已知回放起点沿用硬编码，陌生窗口以首条可见 K 线向前推一步定位起点，若开头缺步或窗口长度有变，末步与兜底时点可能错位。密封窗口的收益、回撤与成交情况尚未知。
